@@ -5,6 +5,8 @@ import joblib
 import pandas as pd
 import streamlit as st
 from sqlalchemy import create_engine, text
+from urllib.parse import urlparse
+from sqlalchemy.engine import URL
 
 # ---------------------------------------------------------
 # 1. Page Configuration
@@ -38,36 +40,58 @@ except Exception as e:
 # ---------------------------------------------------------
 # 3. Database Connection & Table Initialization (Pure-Python pg8000)
 # ---------------------------------------------------------
+# ---------------------------------------------------------
+# 3. Database Connection & Table Initialization (Safe & Crash-Proof)
+# ---------------------------------------------------------
 @st.cache_resource
 def get_db_engine():
+    raw_url = ""
     try:
-        db_url = st.secrets["DATABASE_URL"]
+        raw_url = st.secrets["DATABASE_URL"].strip()
     except Exception:
-        db_url = os.environ.get("DATABASE_URL", "sqlite:///fraud_logs.db")
+        raw_url = os.environ.get("DATABASE_URL", "").strip()
 
-    # Force pure-Python pg8000 driver (zero C-extension build errors)
-    if db_url.startswith("postgres://"):
-        db_url = db_url.replace("postgres://", "postgresql+pg8000://", 1)
-    elif db_url.startswith("postgresql://"):
-        db_url = db_url.replace("postgresql://", "postgresql+pg8000://", 1)
-    elif "+psycopg2" in db_url:
-        db_url = db_url.replace("+psycopg2", "+pg8000", 1)
-    elif "+psycopg" in db_url:
-        db_url = db_url.replace("+psycopg", "+pg8000", 1)
+    # Clean up if user pasted full `psql 'postgresql://...'` command
+    if raw_url.startswith("psql "):
+        raw_url = raw_url[5:].strip()
+    raw_url = raw_url.strip("'\"")
 
-    connect_args = {}
-    if "pg8000" in db_url and "?" in db_url:
-        db_url = db_url.split("?")[0]
+    if not raw_url:
+        return create_engine("sqlite:///fraud_logs.db", pool_pre_ping=True)
+
+    # Normalize scheme so urlparse extracts host/user/pass/port/db cleanly
+    normalized = raw_url
+    for prefix in ("postgresql+pg8000://", "postgresql+psycopg2://", "postgresql+psycopg://", "postgres://"):
+        if normalized.startswith(prefix):
+            normalized = "postgresql://" + normalized[len(prefix):]
+            break
+
+    # Handle passwords with unencoded '@' by splitting on the LAST '@' before the host
+    try:
+        scheme_rest = normalized.split("://", 1)[1]
+        creds, host_db = scheme_rest.rsplit("@", 1)
+        username, password = creds.split(":", 1)
+        parsed = urlparse("postgresql://placeholder@" + host_db)
+
+        db_object = URL.create(
+            drivername="postgresql+pg8000",
+            username=username,
+            password=password,
+            host=parsed.hostname,
+            port=parsed.port or 5432,
+            database=parsed.path.lstrip("/") or "postgres",
+        )
         ssl_context = ssl.create_default_context()
         ssl_context.check_hostname = False
         ssl_context.verify_mode = ssl.CERT_NONE
-        connect_args["ssl_context"] = ssl_context
 
-    return create_engine(db_url, connect_args=connect_args, pool_pre_ping=True)
+        return create_engine(db_object, connect_args={"ssl_context": ssl_context}, pool_pre_ping=True)
+    except Exception:
+        return create_engine("sqlite:///fraud_logs.db", pool_pre_ping=True)
 
 engine = get_db_engine()
 
-def init_db():
+def init_db(db_engine):
     create_table_sql = """
     CREATE TABLE IF NOT EXISTS transaction_logs (
         id SERIAL PRIMARY KEY,
@@ -85,13 +109,19 @@ def init_db():
         model_name VARCHAR(50) NOT NULL
     );
     """
-    if engine.url.drivername == "sqlite":
+    if db_engine.url.drivername == "sqlite":
         create_table_sql = create_table_sql.replace("SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
 
-    with engine.begin() as conn:
+    with db_engine.begin() as conn:
         conn.execute(text(create_table_sql))
 
-init_db()
+try:
+    init_db(engine)
+except Exception as conn_err:
+    st.warning(f"⚠️ Cloud PostgreSQL unreachable ({type(conn_err).__name__}: check host/pooler in Secrets). Using SQLite fallback.")
+    engine = create_engine("sqlite:///fraud_logs.db", pool_pre_ping=True)
+    init_db(engine)
+
 
 def save_prediction_to_sql(record: dict):
     insert_sql = text("""
