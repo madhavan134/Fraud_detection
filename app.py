@@ -37,16 +37,19 @@ except Exception as e:
 # ---------------------------------------------------------
 # 3. Database Connection & Table Initialization (Cached)
 # ---------------------------------------------------------
+
 @st.cache_resource
 def get_db_engine():
-    # Safely check Streamlit Secrets without crashing if secrets.toml doesn't exist locally
     try:
         db_url = st.secrets["DATABASE_URL"]
     except Exception:
         db_url = os.environ.get("DATABASE_URL", "sqlite:///fraud_logs.db")
 
     if db_url.startswith("postgres://"):
-        db_url = db_url.replace("postgres://", "postgresql://", 1)
+        db_url = db_url.replace("postgres://", "postgresql+psycopg://", 1)
+    elif db_url.startswith("postgresql://"):
+        db_url = db_url.replace("postgresql://", "postgresql+psycopg://", 1)
+
     return create_engine(db_url, pool_pre_ping=True)
 
 engine = get_db_engine()
