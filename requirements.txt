@@ -5,4 +5,4 @@ scikit-learn==1.8.0
 xgboost==3.4.1
 joblib==1.5.2
 SQLAlchemy==2.0.43
-psycopg2-binary==2.9.10
+pg8000
