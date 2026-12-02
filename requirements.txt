@@ -5,4 +5,4 @@ scikit-learn
 xgboost
 joblib
 SQLAlchemy
-psycopg2-binary
+psycopg2[binary]
