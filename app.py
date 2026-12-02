@@ -1,4 +1,5 @@
 import os
+import ssl
 from datetime import datetime, timezone
 import joblib
 import pandas as pd
@@ -31,13 +32,12 @@ try:
     threshold = float(artifact["optimal_threshold"])
     feature_cols = artifact["features"]
 except Exception as e:
-    st.error(f"Could not load 'fraud_model.pkl'. Make sure it is in the same folder as app.py. Error: {e}")
+    st.error(f"Could not load 'fraud_model.pkl'. Error: {e}")
     st.stop()
 
 # ---------------------------------------------------------
-# 3. Database Connection & Table Initialization (Cached)
+# 3. Database Connection & Table Initialization (Pure-Python pg8000)
 # ---------------------------------------------------------
-
 @st.cache_resource
 def get_db_engine():
     try:
@@ -45,12 +45,25 @@ def get_db_engine():
     except Exception:
         db_url = os.environ.get("DATABASE_URL", "sqlite:///fraud_logs.db")
 
+    # Force pure-Python pg8000 driver (zero C-extension build errors)
     if db_url.startswith("postgres://"):
-        db_url = db_url.replace("postgres://", "postgresql+psycopg://", 1)
+        db_url = db_url.replace("postgres://", "postgresql+pg8000://", 1)
     elif db_url.startswith("postgresql://"):
-        db_url = db_url.replace("postgresql://", "postgresql+psycopg://", 1)
+        db_url = db_url.replace("postgresql://", "postgresql+pg8000://", 1)
+    elif "+psycopg2" in db_url:
+        db_url = db_url.replace("+psycopg2", "+pg8000", 1)
+    elif "+psycopg" in db_url:
+        db_url = db_url.replace("+psycopg", "+pg8000", 1)
 
-    return create_engine(db_url, pool_pre_ping=True)
+    connect_args = {}
+    if "pg8000" in db_url and "?" in db_url:
+        db_url = db_url.split("?")[0]
+        ssl_context = ssl.create_default_context()
+        ssl_context.check_hostname = False
+        ssl_context.verify_mode = ssl.CERT_NONE
+        connect_args["ssl_context"] = ssl_context
+
+    return create_engine(db_url, connect_args=connect_args, pool_pre_ping=True)
 
 engine = get_db_engine()
 
@@ -114,8 +127,7 @@ with st.sidebar:
         step=0.05,
         help="Transactions with fraud probability >= threshold are flagged as FRAUD."
     )
-    # Check engine driver instead of touching st.secrets again
-    db_type = "Local SQLite (fraud_logs.db)" if engine.url.drivername == "sqlite" else "Cloud PostgreSQL"
+    db_type = "Local SQLite (fraud_logs.db)" if engine.url.drivername == "sqlite" else "Cloud PostgreSQL (pg8000)"
     st.caption(f"🗄️ **Database:** {db_type}")
 
 # ---------------------------------------------------------
