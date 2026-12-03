@@ -3,8 +3,6 @@ In this full end-to-end tutorial, we solve a real-world financial fraud problem 
 
 This Fraud Detection Machine Learning Project is perfect for data science, AI, and ML enthusiasts who want to build a strong portfolio project and learn how fraud analytics works in real banking systems — especially useful for data science interview assignments.
 
-📺 YouTube Link: Watch the Tutorial
-
 What This Project Covers
 We cover the entire pipeline — from understanding raw transaction data to building high-performance fraud detection models — explained step-by-step in a practical, interview-ready approach.
 
