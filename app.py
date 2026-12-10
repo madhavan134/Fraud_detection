@@ -2,6 +2,7 @@ from datetime import datetime
 import os
 import sqlite3
 import joblib
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -35,7 +36,7 @@ def load_model_artifact(path: str = MODEL_PATH):
 try:
     model_pipeline, default_threshold = load_model_artifact(MODEL_PATH)
 except FileNotFoundError:
-    st.error(f"Model file `{MODEL_PATH}` not found. Export it from your notebook first.")
+    st.error(f"Model file `{MODEL_PATH}` not found. Place `fraud_model.pkl` in the same folder as `app.py`.")
     st.stop()
 
 
@@ -104,21 +105,37 @@ def compute_shapley_contributions(pipeline, input_df: pd.DataFrame) -> pd.DataFr
     )
 
 
+def plot_shapley_bar(shap_df: pd.DataFrame):
+    top_df = shap_df.head(10).iloc[::-1]
+    colors = ["#D9534F" if val > 0 else "#2E7D32" for val in top_df["Shapley Value (Log-Odds)"]]
+
+    fig, ax = plt.subplots(figsize=(6.5, 4.0))
+    ax.barh(top_df["Feature"], top_df["Shapley Value (Log-Odds)"], color=colors)
+    ax.axvline(0, color="#555555", linewidth=0.9, linestyle="--")
+    ax.set_xlabel("Shapley Value (Log-Odds Impact)")
+    ax.set_title("Top Feature Risk Contributions", fontweight="bold")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.grid(axis="x", linestyle=":", alpha=0.4)
+    plt.tight_layout()
+    return fig
+
+
 # -----------------------------------------------------------------------------
-# 4. SQLite Audit Logger (Safe Persistence - Never Drops Data)
+# 4. SQLite Audit Logger (Explicit SQL Inserts & Safe Persistence)
 # -----------------------------------------------------------------------------
-EXPECTED_COLS = [
-    "timestamp",
-    "tx_type",
-    "amount",
-    "oldbalanceOrg",
-    "oldbalanceDest",
-    "projected_newbalanceOrig",
-    "projected_newbalanceDest",
-    "fraud_probability",
-    "threshold",
-    "decision",
-]
+TABLE_SCHEMA = {
+    "timestamp": "TEXT",
+    "tx_type": "TEXT",
+    "amount": "REAL",
+    "oldbalanceOrg": "REAL",
+    "oldbalanceDest": "REAL",
+    "projected_newbalanceOrig": "REAL",
+    "projected_newbalanceDest": "REAL",
+    "fraud_probability": "REAL",
+    "threshold": "REAL",
+    "decision": "TEXT",
+}
 
 
 def init_db():
@@ -139,26 +156,48 @@ def init_db():
                 decision TEXT
             )
         """)
+        existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(audit_logs)").fetchall()}
+        for col_name, col_type in TABLE_SCHEMA.items():
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE audit_logs ADD COLUMN {col_name} {col_type}")
         conn.commit()
     finally:
         conn.close()
 
 
-def log_predictions(scored_df: pd.DataFrame, threshold: float):
+def log_predictions(scored_df: pd.DataFrame, threshold: float) -> int:
     init_db()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    records = scored_df.assign(timestamp=now_str, threshold=float(threshold)).rename(
-        columns={
-            "type": "tx_type",
-            "newbalanceOrig": "projected_newbalanceOrig",
-            "newbalanceDest": "projected_newbalanceDest",
-        }
-    )[EXPECTED_COLS]
+    rows_to_insert = [
+        (
+            now_str,
+            str(row["type"]),
+            float(row["amount"]),
+            float(row["oldbalanceOrg"]),
+            float(row["oldbalanceDest"]),
+            float(row["newbalanceOrig"]),
+            float(row["newbalanceDest"]),
+            float(row["fraud_probability"]),
+            float(threshold),
+            str(row["decision"]),
+        )
+        for _, row in scored_df.iterrows()
+    ]
 
     conn = sqlite3.connect(DB_PATH)
     try:
-        records.to_sql("audit_logs", conn, if_exists="append", index=False)
+        conn.executemany(
+            """
+            INSERT INTO audit_logs (
+                timestamp, tx_type, amount, oldbalanceOrg, oldbalanceDest,
+                projected_newbalanceOrig, projected_newbalanceDest,
+                fraud_probability, threshold, decision
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows_to_insert,
+        )
         conn.commit()
+        return len(rows_to_insert)
     finally:
         conn.close()
 
@@ -174,6 +213,7 @@ threshold = st.sidebar.slider("Fraud Probability Threshold", 0.05, 0.95, default
 st.sidebar.info(
     "**Pre-Auth Mode Active:** Only pre-transaction fields (`type`, `amount`, `oldbalanceOrg`, `oldbalanceDest`) are requested."
 )
+st.sidebar.caption(f"🗄️ Audit DB: `{DB_PATH}`")
 
 st.title("🛡️ Real-Time Transaction Fraud Detection")
 tab_single, tab_batch, tab_logs = st.tabs(
@@ -218,8 +258,9 @@ with tab_single:
         result_df = model_df.copy()
         result_df["fraud_probability"] = prob
         result_df["decision"] = decision
-        log_predictions(result_df, threshold)
-        st.success(f"Logged to `{DB_PATH}`")
+
+        saved_count = log_predictions(result_df, threshold)
+        st.success(f"Saved {saved_count} record to `{DB_PATH}`")
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Decision", decision)
@@ -237,8 +278,9 @@ with tab_single:
 
         chart_col, table_col = st.columns([1.2, 1])
         with chart_col:
-            chart_data = shap_df.set_index("Feature")["Shapley Value (Log-Odds)"].iloc[::-1]
-            st.bar_chart(chart_data, horizontal=True)
+            fig = plot_shapley_bar(shap_df)
+            st.pyplot(fig, use_container_width=True)
+            plt.close(fig)
         with table_col:
             st.dataframe(shap_df, use_container_width=True, hide_index=True)
 
@@ -261,3 +303,51 @@ with tab_batch:
 
             batch_scored = batch_features.copy()
             batch_scored["fraud_probability"] = probs
+            batch_scored["decision"] = decisions
+
+            saved_count = log_predictions(batch_scored, threshold)
+            st.success(f"Scored and saved {saved_count:,} transactions to `{DB_PATH}`.")
+
+            b1, b2, b3 = st.columns(3)
+            b1.metric("Total Scored", f"{len(batch_scored):,}")
+            b2.metric("Flagged Fraud", f"{(decisions == 'BLOCK (FRAUD)').sum():,}")
+            b3.metric("Approved", f"{(decisions == 'APPROVE').sum():,}")
+
+            st.dataframe(batch_scored, use_container_width=True, hide_index=True)
+            st.download_button(
+                label="⬇️ Download Scored Batch CSV",
+                data=batch_scored.to_csv(index=False).encode("utf-8"),
+                file_name=f"scored_transactions_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+                mime="text/csv",
+            )
+
+with tab_logs:
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        total_rows = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
+        logs_df = pd.read_sql_query("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100", conn)
+        full_logs_df = pd.read_sql_query("SELECT * FROM audit_logs ORDER BY id DESC", conn)
+    finally:
+        conn.close()
+
+    col_hdr, col_refresh, col_export = st.columns([3.5, 1, 1.2])
+    with col_hdr:
+        st.subheader("Recent Production Audit Logs (SQLite)")
+        st.caption(f"📁 Database file: `{DB_PATH}`")
+    with col_refresh:
+        st.button("🔄 Refresh Logs", use_container_width=True)
+    with col_export:
+        st.download_button(
+            label="⬇️ Export CSV",
+            data=full_logs_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"fraud_audit_logs_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+            mime="text/csv",
+            disabled=full_logs_df.empty,
+            use_container_width=True,
+        )
+
+    if logs_df.empty:
+        st.info("No transactions scored yet. Score a transaction in Tab 1 or Tab 2 first.")
+    else:
+        st.caption(f"Showing latest {len(logs_df)} of **{total_rows:,}** total saved records.")
+        st.dataframe(logs_df, use_container_width=True, hide_index=True)
