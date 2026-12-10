@@ -85,9 +85,9 @@ def compute_shapley_contributions(pipeline, input_df: pd.DataFrame) -> pd.DataFr
         contribs = classifier.get_booster().predict(dmat, pred_contribs=True)[0]
         shap_vals = contribs[:-1]
     elif hasattr(classifier, "coef_"):
-        shap_vals = X_transformed[0] * classifier.coef_[0]
+        shap_vals = np.asarray(X_transformed)[0] * classifier.coef_[0]
     else:
-        shap_vals = classifier.feature_importances_ * np.sign(X_transformed[0])
+        shap_vals = classifier.feature_importances_ * np.sign(np.asarray(X_transformed)[0])
 
     return (
         pd.DataFrame({
@@ -234,7 +234,13 @@ with tab_single:
 
         st.markdown("#### 🔍 Feature Risk Contributions (Shapley Values)")
         shap_df = compute_shapley_contributions(model_pipeline, model_df)
-        st.dataframe(shap_df, use_container_width=True, hide_index=True)
+
+        chart_col, table_col = st.columns([1.2, 1])
+        with chart_col:
+            chart_data = shap_df.set_index("Feature")["Shapley Value (Log-Odds)"].iloc[::-1]
+            st.bar_chart(chart_data, horizontal=True)
+        with table_col:
+            st.dataframe(shap_df, use_container_width=True, hide_index=True)
 
 with tab_batch:
     st.subheader("Batch CSV Transaction Scoring")
@@ -255,10 +261,3 @@ with tab_batch:
 
             batch_scored = batch_features.copy()
             batch_scored["fraud_probability"] = probs
-            batch_scored["decision"] = decisions
-
-            log_predictions(batch_scored, threshold)
-            st.success(f"Scored and logged {len(batch_scored):,} transactions to `{DB_PATH}`.")
-
-            b1, b2, b3 = st.columns(3)
-            b1.metric("Total Scored", f"{len(batch_scored):,}")
