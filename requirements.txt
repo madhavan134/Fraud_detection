@@ -6,3 +6,4 @@ xgboost==3.4.1
 joblib==1.5.2
 SQLAlchemy==2.0.43
 pg8000
+matplotlib
