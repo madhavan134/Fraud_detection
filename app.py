@@ -35,7 +35,6 @@ except FileNotFoundError:
     st.error(f"Model file `{MODEL_PATH}` not found. Export it from your notebook first.")
     st.stop()
 
-
 # -----------------------------------------------------------------------------
 # 2. Pre-Authorization Feature Projection (Zero Post-Settlement Input Needed)
 # -----------------------------------------------------------------------------
@@ -44,15 +43,22 @@ def prepare_pre_auth_features(df: pd.DataFrame) -> pd.DataFrame:
     is_outgoing = data["type"].isin(["TRANSFER", "CASH_OUT", "PAYMENT", "DEBIT"])
     is_cash_in = data["type"] == "CASH_IN"
 
+    # Orig: decreases on outgoing transactions, increases on CASH_IN
     data["newbalanceOrig"] = np.where(
         is_outgoing,
         np.maximum(0.0, data["oldbalanceOrg"] - data["amount"]),
         np.where(is_cash_in, data["oldbalanceOrg"] + data["amount"], data["oldbalanceOrg"]),
     )
+
+    # Dest: decreases on CASH_IN (floored at 0), increases on TRANSFER/CASH_OUT
     data["newbalanceDest"] = np.where(
-        data["type"].isin(["TRANSFER", "CASH_IN"]),
-        data["oldbalanceDest"] + data["amount"],
-        data["oldbalanceDest"],
+        is_cash_in,
+        np.maximum(0.0, data["oldbalanceDest"] - data["amount"]),
+        np.where(
+            data["type"].isin(["TRANSFER", "CASH_OUT"]),
+            data["oldbalanceDest"] + data["amount"],
+            data["oldbalanceDest"],
+        ),
     )
     return data
 
